@@ -1,0 +1,209 @@
+name: Build Engine Fixes for Skyrim 1.7.104.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ae:
+    if: github.repository == 'gikki82/EngineFixesSkyrim64' && github.ref == 'refs/heads/master'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SOURCE_REVISION: b289e3deae71ce3915bb19c5faeeda8bf6c6a25c
+      COMMONLIB_REVISION: d470c02dc642ddadc96b5151c299980c1c46a8e4
+      VCPKG_REVISION: 7f3781e19cc7d4e4882a4caec01668c6f7b5c163
+      VCPKG_TOOL_TAG: '2026-07-27'
+      VCPKG_TOOL_SHA256: 13b8175e99a884c5ad34249218754b45541a1a63f216e92603aee57a285ac741
+      VCPKG_DISABLE_METRICS: '1'
+      VCPKG_BINARY_SOURCES: clear
+
+    steps:
+      - name: Check out original source and submodules
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          repository: aers/EngineFixesSkyrim64
+          ref: ${{ env.SOURCE_REVISION }}
+          path: source
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check out the vcpkg registry at the source baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_REVISION }}
+          path: vcpkg
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify sources and prepare the runner
+        run: |
+          New-Item -ItemType Directory -Path evidence | Out-Null
+
+          $source = git -C source rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $source -ne $env:SOURCE_REVISION) { throw 'Wrong Engine Fixes source' }
+          $submodules = git -C source submodule status --recursive
+          if ($LASTEXITCODE -ne 0 -or !$submodules -or ($submodules -match '^[+-U]')) {
+            throw 'Submodule checkout does not match the source gitlinks'
+          }
+          $commonlib = git -C source/extern/CommonLibSSE rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commonlib -ne $env:COMMONLIB_REVISION) { throw 'Wrong CommonLibSSE source' }
+
+          $registry = git -C vcpkg rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $registry -ne $env:VCPKG_REVISION) { throw 'Wrong vcpkg checkout' }
+          $manifest = Get-Content source/vcpkg.json -Raw | ConvertFrom-Json
+          if ($manifest.'builtin-baseline' -ne $registry) { throw 'vcpkg baseline mismatch' }
+          $toolTag = Select-String -Path vcpkg/scripts/vcpkg-tool-metadata.txt -Pattern '^VCPKG_TOOL_RELEASE_TAG=(.+)$'
+          if (!$toolTag -or $toolTag.Matches[0].Groups[1].Value -ne $env:VCPKG_TOOL_TAG) {
+            throw 'Wrong vcpkg tool release'
+          }
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Visual Studio 2022 x64 C++ tools unavailable' }
+          $msvc = (Get-Content (Join-Path $vs 'VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt') -Raw).Trim()
+          $cl = Join-Path $vs "VC/Tools/MSVC/$msvc/bin/Hostx64/x64/cl.exe"
+          if (!(Test-Path -LiteralPath $cl -PathType Leaf)) { throw 'x64 cl.exe is missing' }
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10'
+          $sdks = @(Get-ChildItem (Join-Path $kits 'Include') -Directory |
+            Where-Object { Test-Path (Join-Path $kits "Lib/$($_.Name)/um/x64/kernel32.lib") } |
+            Select-Object -ExpandProperty Name)
+          if (!$sdks.Count) { throw 'Windows SDK x64 libraries are missing' }
+          $cmake = @(cmake --version)
+          if ($LASTEXITCODE -ne 0 -or $cmake[0] -notmatch 'cmake version (\d+\.\d+\.\d+)' -or
+              [version]$Matches[1] -lt [version]'3.21') { throw 'CMake 3.21 or later is required' }
+
+          $vcpkgRoot = (Resolve-Path vcpkg).Path
+          $tool = Join-Path $vcpkgRoot 'vcpkg.exe'
+          $toolUrl = "https://github.com/microsoft/vcpkg-tool/releases/download/$env:VCPKG_TOOL_TAG/vcpkg.exe"
+          Invoke-WebRequest -Uri $toolUrl -OutFile $tool -TimeoutSec 120
+          $digest = (Get-FileHash $tool -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -ne $env:VCPKG_TOOL_SHA256) { throw 'vcpkg.exe SHA-256 mismatch' }
+          $vcpkgVersion = & $tool version
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg.exe failed its version check' }
+          "VCPKG_ROOT=$vcpkgRoot" >> $env:GITHUB_ENV
+
+          @{
+            source = $source
+            commonlib = $commonlib
+            recursive_submodules = @($submodules)
+            vcpkg_registry = $registry
+            vcpkg_tool_release = $toolUrl
+            vcpkg_tool_sha256 = $digest
+            vcpkg_tool = ($vcpkgVersion -join ' ')
+            runner_image = $env:ImageOS
+            runner_image_version = $env:ImageVersion
+            workflow_sha = $env:GITHUB_SHA
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            cmake = $cmake[0]
+            visual_studio_install = $vs
+            default_x64_compiler = (Get-Item -LiteralPath $cl).VersionInfo.FileVersion
+            installed_x64_sdks = $sdks
+            configure_preset = 'vs2022-windows-vcpkg-release-ae'
+            build_preset = 'release-ae'
+            platform = 'x64'
+            target_triplet = 'x64-windows-static'
+            copy_build = $false
+          } | ConvertTo-Json | Set-Content evidence/provenance.json
+
+      - name: Configure and build AE Release
+        working-directory: source
+        run: |
+          $env:Skyrim64Path = $null
+          $PSNativeCommandUseErrorActionPreference = $false
+          $build = 'buildae/release'
+
+          cmake --preset vs2022-windows-vcpkg-release-ae -A x64 -DCOPY_BUILD=OFF 2>&1 |
+            Tee-Object ../evidence/configure.log
+          $configureExit = $LASTEXITCODE
+          if (Test-Path "$build/vcpkg-manifest-install.log") {
+            Copy-Item "$build/vcpkg-manifest-install.log" ../evidence/
+          }
+          if ($configureExit -ne 0) { throw "CMake configure failed: $configureExit" }
+
+          $cache = Get-Content "$build/CMakeCache.txt"
+          foreach ($pattern in @('^COPY_BUILD:[^=]+=OFF$', '^BUILD_SKYRIMAE:[^=]+=(TRUE|ON|1)$',
+                                  '^CMAKE_GENERATOR_PLATFORM:[^=]+=x64$',
+                                  '^CMAKE_GENERATOR_TOOLSET:[^=]+=v143$',
+                                  '^VCPKG_TARGET_TRIPLET:[^=]+=x64-windows-static$')) {
+            if (!($cache -match $pattern)) { throw "Unexpected CMake cache; expected $pattern" }
+          }
+          if ($cache -match '^Skyrim64Path:[^=]+=.+' ) { throw 'Unexpected Skyrim installation path' }
+
+          $compiler = Select-String -Path "$build/CMakeFiles/*/CMakeCXXCompiler.cmake" -Pattern '^set\(CMAKE_CXX_(COMPILER|COMPILER_ID|COMPILER_VERSION) '
+          $project = Select-String -Path "$build/EngineFixes.vcxproj" -Pattern '<(WindowsTargetPlatformVersion|PlatformToolset)>'
+          if (!$compiler -or !$project) { throw 'Selected toolchain metadata is missing' }
+          @($compiler.Line; $project.Line) | Select-Object -Unique |
+            Set-Content ../evidence/selected-toolchain.txt
+          $installedPorts = "$build/vcpkg_installed/vcpkg/status"
+          if (!(Test-Path -LiteralPath $installedPorts -PathType Leaf)) {
+            throw 'Resolved vcpkg package inventory is missing'
+          }
+          Copy-Item -LiteralPath $installedPorts -Destination ../evidence/resolved-vcpkg-packages.txt
+
+          cmake --build --preset release-ae 2>&1 | Tee-Object ../evidence/build.log
+          if ($LASTEXITCODE -ne 0) { throw "CMake build failed: $LASTEXITCODE" }
+
+      - name: Stage Vortex payload and record SHA-256
+        run: |
+          $output = 'source/buildae/release/Release'
+          $companions = 'source/Skyrim/Data/SKSE/Plugins'
+          $plugins = 'mod/SKSE/Plugins'
+          $emptyHash = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+          $expectedCompanions = @{
+            'EngineFixes.toml' = 'e7fdfde380f4b6579d0d3d699869b9dbd43226e67cc9ba259d08e7f15260c905'
+            'EngineFixes_SNCT.ini' = $emptyHash
+            'EngineFixes_preload.txt' = $emptyHash
+          }
+
+          New-Item -ItemType Directory -Path $plugins -Force | Out-Null
+          foreach ($name in 'EngineFixes.dll', 'EngineFixes.pdb') {
+            $file = Get-Item -LiteralPath "$output/$name"
+            if ($file.PSIsContainer -or !$file.Length) { throw "Invalid AE build output: $name" }
+            Copy-Item -LiteralPath $file.FullName -Destination $plugins
+          }
+          foreach ($name in ($expectedCompanions.Keys | Sort-Object)) {
+            $file = "$companions/$name"
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expectedCompanions[$name]) {
+              throw "Original companion bytes differ: $name"
+            }
+            Copy-Item -LiteralPath $file -Destination $plugins
+          }
+          Copy-Item -LiteralPath source/LICENSE -Destination evidence/upstream-LICENSE.txt
+
+          Get-ChildItem -LiteralPath $plugins -File | Sort-Object Name | ForEach-Object {
+            [pscustomobject]@{
+              Path = "SKSE/Plugins/$($_.Name)"
+              Bytes = $_.Length
+              SHA256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+          } | Export-Csv -NoTypeInformation evidence/SHA256-MANIFEST.csv
+
+      - name: Upload the five-file Vortex payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: EngineFixes-1.7.104-AE-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: mod/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: EngineFixes-build-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
+
